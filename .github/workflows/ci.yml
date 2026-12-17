@@ -1,0 +1,289 @@
+name: Build libdave
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      doRelease:
+        description: 'Publish new release'
+        type: boolean
+        default: true
+        required: false
+      libdaveRef:
+        description: 'discord/libdave git ref (branch or tag)'
+        type: string
+        default: 'main'
+        required: false
+      opensslVer:
+        description: 'OpenSSL 3.x version'
+        type: string
+        default: '3.4.1'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build_libdave:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux64
+            os: linux
+            arch: x86_64
+            cmake_sys: Linux
+            cmake_proc: x86_64
+            openssl_target: linux-x86_64
+            cc: gcc
+            cxx: g++
+            ar: ar
+            ranlib: ranlib
+            extra_flags: ""
+
+          - target: linux32
+            os: linux
+            arch: i686
+            cmake_sys: Linux
+            cmake_proc: i686
+            openssl_target: linux-generic32
+            cc: gcc
+            cxx: g++
+            ar: ar
+            ranlib: ranlib
+            extra_flags: "-m32"
+
+          - target: linuxarm64
+            os: linux
+            arch: aarch64
+            cmake_sys: Linux
+            cmake_proc: aarch64
+            openssl_target: linux-aarch64
+            cc: aarch64-linux-gnu-gcc
+            cxx: aarch64-linux-gnu-g++
+            ar: aarch64-linux-gnu-ar
+            ranlib: aarch64-linux-gnu-ranlib
+            extra_flags: ""
+
+          - target: win64
+            os: windows
+            arch: x86_64
+            cmake_sys: Windows
+            cmake_proc: x86_64
+            openssl_target: mingw64
+            cc: x86_64-w64-mingw32-gcc-posix
+            cxx: x86_64-w64-mingw32-g++-posix
+            ar: x86_64-w64-mingw32-ar
+            ranlib: x86_64-w64-mingw32-ranlib
+            extra_flags: ""
+
+          - target: win32
+            os: windows
+            arch: i686
+            cmake_sys: Windows
+            cmake_proc: i686
+            openssl_target: mingw
+            cc: i686-w64-mingw32-gcc-posix
+            cxx: i686-w64-mingw32-g++-posix
+            ar: i686-w64-mingw32-ar
+            ranlib: i686-w64-mingw32-ranlib
+            extra_flags: ""
+
+          - target: winarm64
+            os: windows
+            arch: aarch64
+            cmake_sys: Windows
+            cmake_proc: ARM64
+            openssl_target: mingw64
+            cc: aarch64-w64-mingw32-gcc
+            cxx: aarch64-w64-mingw32-g++
+            ar: aarch64-w64-mingw32-ar
+            ranlib: aarch64-w64-mingw32-ranlib
+            extra_flags: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build perl pkg-config zip xz-utils curl
+
+          case "${{ matrix.target }}" in
+            linux32)
+              sudo apt-get install -y gcc-multilib g++-multilib
+              ;;
+            linuxarm64)
+              sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+              ;;
+            win64|win32)
+              sudo apt-get install -y mingw-w64
+              ;;
+            winarm64)
+              LLVM_MINGW_VER="20241217"
+              curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VER}/llvm-mingw-${LLVM_MINGW_VER}-ucrt-ubuntu-20.04-x86_64.tar.xz" -o /tmp/llvm-mingw.tar.xz
+              sudo mkdir -p /opt/llvm-mingw
+              sudo tar -xf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1
+              echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
+              ;;
+          esac
+
+      - name: Cache OpenSSL (${{ matrix.target }})
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openssl-prefix
+          key: openssl-${{ inputs.opensslVer || '3.4.1' }}-${{ matrix.target }}-v1
+
+      - name: Build OpenSSL 3.x static (${{ matrix.target }})
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          set -xe
+          OPENSSL_VER="${{ inputs.opensslVer || '3.4.1' }}"
+          mkdir -p /tmp/src && cd /tmp/src
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" -o openssl.tar.gz
+          tar -xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VER}"
+
+          export CC="${{ matrix.cc }}"
+          export CXX="${{ matrix.cxx }}"
+          export AR="${{ matrix.ar }}"
+          export RANLIB="${{ matrix.ranlib }}"
+
+          OPENSSL_EXTRA=""
+          if [[ "${{ matrix.target }}" == "winarm64" ]]; then
+            OPENSSL_EXTRA="no-asm"
+          fi
+
+          ./Configure "${{ matrix.openssl_target }}" \
+            no-shared no-tests no-apps no-docs no-legacy \
+            ${{ matrix.extra_flags }} $OPENSSL_EXTRA \
+            --prefix=/tmp/openssl-prefix \
+            --libdir=lib
+
+          make -j"$(nproc)" build_libs
+          make install_dev
+
+      - name: Clone & Build libdave (${{ matrix.target }})
+        run: |
+          set -xe
+          LIBDAVE_REF="${{ inputs.libdaveRef || 'main' }}"
+          mkdir -p /tmp/work && cd /tmp/work
+          git clone --recursive --branch "$LIBDAVE_REF" https://github.com/discord/libdave.git
+          cd libdave
+
+          GIT_REV="$(git rev-parse --short HEAD)"
+          echo "libdave_rev=${GIT_REV}" >> "$GITHUB_ENV"
+
+          # Generate CMake toolchain file for clean cross-compilation
+          cat <<EOF > /tmp/work/toolchain.cmake
+          set(CMAKE_SYSTEM_NAME ${{ matrix.cmake_sys }})
+          set(CMAKE_SYSTEM_PROCESSOR ${{ matrix.cmake_proc }})
+          set(CMAKE_C_COMPILER ${{ matrix.cc }})
+          set(CMAKE_CXX_COMPILER ${{ matrix.cxx }})
+          set(CMAKE_AR ${{ matrix.ar }})
+          set(CMAKE_RANLIB ${{ matrix.ranlib }})
+          set(CMAKE_C_FLAGS_INIT "${{ matrix.extra_flags }}")
+          set(CMAKE_CXX_FLAGS_INIT "${{ matrix.extra_flags }}")
+          set(CMAKE_FIND_ROOT_PATH /tmp/openssl-prefix)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF
+
+          cd cpp
+          cmake -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/work/toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DENABLE_TESTING=OFF \
+            -DOPENSSL_ROOT_DIR=/tmp/openssl-prefix \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE
+
+          cmake --build build -j"$(nproc)"
+
+      - name: Package artifact (${{ matrix.target }})
+        run: |
+          set -xe
+          PKG_NAME="libdave-${{ env.libdave_rev }}-${{ matrix.target }}"
+          PKG_ROOT="/tmp/pkg/${PKG_NAME}"
+          mkdir -p "${PKG_ROOT}/include/dave" "${PKG_ROOT}/lib" "${PKG_ROOT}/licenses" "${GITHUB_WORKSPACE}/artifacts"
+
+          # Copy public C header
+          cp /tmp/work/libdave/cpp/includes/dave/dave.h "${PKG_ROOT}/include/dave/"
+
+          # Copy libdave.a + OpenSSL static libs so V can link everything from one folder
+          find /tmp/work/libdave/cpp/build -name "libdave.a" -exec cp {} "${PKG_ROOT}/lib/" \;
+          cp /tmp/openssl-prefix/lib/libssl.a /tmp/openssl-prefix/lib/libcrypto.a "${PKG_ROOT}/lib/"
+
+          # Copy licenses (libdave MIT + mlspp BSD-2-Clause + OpenSSL Apache-2.0)
+          cp /tmp/work/libdave/LICENSE "${PKG_ROOT}/licenses/LICENSE-libdave.txt"
+          find /tmp/work/libdave -maxdepth 4 -iname "LICENSE*" -path "*mlspp*" -exec cp {} "${PKG_ROOT}/licenses/LICENSE-mlspp.txt" \; || true
+          cp /tmp/openssl-prefix/../src/openssl-*/LICENSE.txt "${PKG_ROOT}/licenses/LICENSE-openssl.txt" 2>/dev/null || true
+
+          cd /tmp/pkg
+          if [[ "${{ matrix.os }}" == "windows" ]]; then
+            zip -9 -r "${GITHUB_WORKSPACE}/artifacts/${PKG_NAME}.zip" "${PKG_NAME}"
+          else
+            tar --sort=name -I "xz -T0" -cf "${GITHUB_WORKSPACE}/artifacts/${PKG_NAME}.tar.xz" "${PKG_NAME}"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libdave-${{ matrix.target }}
+          overwrite: true
+          path: artifacts/*
+
+  publish_release:
+    name: Publish release
+    if: ${{ !cancelled() && (github.event.inputs.doRelease == 'true' || github.event_name == 'push') && needs.build_libdave.result == 'success' }}
+    needs: build_libdave
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: libdave-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Create release
+        run: |
+          set -xe
+          shopt -s nullglob
+          RELDATE="$(date +'%Y-%m-%d %H:%M')"
+          TAGNAME="autobuild-$(date +'%Y-%m-%d-%H-%M')"
+          cd artifacts
+          sha256sum *.{zip,tar.xz} > checksums.sha256
+
+          gh release create "$TAGNAME" \
+            --title "libdave Build $RELDATE" \
+            --notes "Prebuilt static \`libdave.a\` + \`dave/dave.h\` + OpenSSL 3.x static libraries for Linux & Windows (x86, x64, arm64)." \
+            *.{zip,tar.xz} checksums.sha256
+
+          # Update rolling 'latest' release with stable filenames (libdave-latest-<target>.*)
+          mkdir -p latest
+          for f in *.tar.xz; do
+            target="${f##*-}"
+            cp "$f" "latest/libdave-latest-${target}"
+          done
+          for f in *.zip; do
+            target="${f##*-}"
+            cp "$f" "latest/libdave-latest-${target}"
+          done
+          (cd latest && sha256sum *.{zip,tar.xz} > checksums.sha256)
+
+          gh release delete --cleanup-tag --yes latest || true
+          sleep 5
+          gh release create latest \
+            --title "Latest libdave Build ($RELDATE)" \
+            --notes "Rolling latest static \`libdave\` builds for MoonVine." \
+            latest/*
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
